@@ -1,0 +1,2367 @@
+# Calculator Service API. Ported from the License and Permit calculator (digitnxt/license-certificate,
+# dev-test at 01c2ba4); see docs/design/services/calculator.md.
+openapi: 3.0.3
+info:
+  title: Calculator Service API
+  version: 3.0.0
+  description: |
+    A DIGIT 3.0 core service: configurable fee rules per tenant and module, estimates priced from the rules in force on a date, and confirm, which has billing raise the demand and the bill. A module is any billing business service; the module name is its business-service code.
+
+    **Headers.** Every route needs `X-Tenant-ID`, and every non-GET route (estimate included) also needs `X-User-ID`. Behind the gateway both are set from the bearer token. A missing one answers `400` with code `MISSING_HEADER` and the header names in `params`. Every read and write is scoped to `X-Tenant-ID`: a rule id of another tenant is not found, and searches and prices see only the caller's rules.
+
+    **Envelope dialect.** Every path is also served under `/v3/canonical/{module}/...` with identical validation and status codes. Request context moves into the body - `requestMetadata.tenantId` replaces `X-Tenant-ID` and `requestMetadata.userInfo.userId` replaces `X-User-ID` - with the payload under `data`; GET and DELETE carry only `requestMetadata`, and query and path parameters stay where they are. Responses become `{"responseMetadata": {...}, "data": <body>}`, and errors `{"responseMetadata": {...}, "errors": [...]}`. The canonical search returns the total as `totalCount` beside `data`. A `requestMetadata.tenantId` that differs from a gateway-set `X-Tenant-ID` answers `400 TENANT_MISMATCH`.
+
+    **Errors.** The platform's bare array `[{code, message, description?, params?}]`. The calculator's own codes are listed under `ErrorCode`. Bean-validation failures (sizes, patterns, required fields) carry the platform's binding codes, for example `Size.calculationRuleRequest.component`, and unknown paths and unexpected failures are rendered the same way as in every core service. A tenant whose calculator schema does not exist yet answers `503 TENANT_SCHEMA_NOT_READY`.
+
+    **Events.** Each rule written is announced on `CALCULATOR_RULE_CREATE_TOPIC` (inserted) or `CALCULATOR_RULE_UPDATE_TOPIC` (changed, closed, switched on or off) as `{eventType, eventTime, tenantId, userId, traceId, data: <rule>}`, after the write commits.
+
+    ## Design summary
+
+    The engine never assumes a fixed payload shape. `/estimate` and `/confirm` accept the caller's raw domain JSON as-is (`entityDetail`), whatever hierarchy it happens to be in. Every `CalculationRule` declares, inline, the JSONPath of only the attribute(s) it actually needs — there is no separate upfront entity-mapping resource to author, and no requirement to describe fields nobody uses.
+
+    To prevent silent drift (two rules quietly pointing at two different paths for what is supposed to be the same attribute), the engine lazily builds a per-module (attributeName → jsonPath) registry from whichever rule first references that name, and rejects, at write time (`409`), any later rule that reuses the same attribute name with a different path. Drift becomes a loud rejection when a rule is authored, never a silent missing line item at calculation time.
+
+    Sub-units of an entity (floors of a property, accessory items of a license, taps of a connection) are addressed the same way — a rule with `scope: SUBENTITY` declares the `subEntityPath` (a JSONPath resolving to the repeating array in the caller's payload) once; every other rule sharing that `component` prefix must resolve to the same array, enforced by the same registry mechanism.
+
+    Rule types (`RATE_MATRIX`, `ADJUSTMENT`, `PENALTY`, `INTEREST`, `TAX`, `AGGREGATION`) and calculation types (`FLAT`, `PERCENTAGE`, `PER_UNIT`, `SLAB`, `FORMULA`) are data, not code — the engine has no hardcoded knowledge of any module's vocabulary (floor, employee count, accessory type, pipe size — all just attribute names declared by rules).
+
+    FORMULA rules are evaluated as JSON Logic (see https://jsonlogic.com) — declarative, JSON-native, no custom parser, safe against injection. AGGREGATION rules derive an entity-level attribute (e.g. total accessory count) from a sum/count/max/min/avg over a sub-entity array, so downstream RATE_MATRIX/ADJUSTMENT rules can band on the derived total exactly as if it had been sent directly.
+
+    ## What this service does NOT own
+    - Demands, bills, payments, or receipts — `/confirm` forwards the calculation straight to the billing service (`POST /demands`, then `POST /bills/_generate`) and returns billing's own response. This service persists nothing about the confirmation itself.
+    - Workflow/process state machines.
+    - Validation of the caller's domain object schema — the engine only reads the paths its rules declare; it does not validate the rest of the payload.
+    - Idempotency/replay handling on `/estimate` or `/confirm` — both are plain recompute-and-forward calls; if replay protection is needed it is billing's own `Idempotency-Key` concern on its `createDemand` call, not this service's.
+
+    ## Effective dating
+    Rules are versioned by date, not by a counter. Every rule carries `effectiveFrom` and an optional `effectiveTo`, and the range is **half-open** — `[effectiveFrom, effectiveTo)` — so a rule ending at instant D and one starting at D are adjacent rather than overlapping. Pricing selects only the rules in force at `asOnDate`: an expired rule and a rule that has not started yet are both excluded.
+    **These are instants, not whole dates.** `effectiveFrom`, `effectiveTo` and `asOnDate` are epoch milliseconds in UTC, sent as a JSON number (`1790085780000` is 2026-09-22T14:03:00Z), as in billing; an ISO-8601 string is refused with 400. `generatedAt` is epoch milliseconds too. Instant precision is what makes two rates for one component on one day expressible. At date granularity, superseding a rule on the day it was created would close it on the date it started — an empty `[d, d)` range the database refuses — so every "create a fee, then refine it this afternoon" flow would fail, which on a fresh tenant is the first thing an admin does. It matters as much for historical pricing: this service stores no record of what it charged, so the only way to explain a past bill is to re-derive it from the rules in force at that moment, and at date granularity a bill priced at 10:00 would re-derive to the 14:00 rate after a same-day change.
+    A UI has two cases. **Apply now** sends the current instant, not the start of the day — start-of-day would overlap hours the previous rule already served. **Schedule for a date** sends 00:00:00 UTC on that date. Backdating is still refused at day granularity: `effectiveFrom` may not precede the start of the current UTC day on a component already live, because request latency and clock skew put a caller's own "now" in the past by the time it is validated.
+    `asOnDate` is **mandatory on `/confirm`** and optional on `/estimate`. Confirm is the call that produces a bill, so defaulting it would let a retry, a replay, or an application sent back and resubmitted a month later be re-priced at the rate current on the day of the retry. Callers pin it to something stable about the application — normally its creation date — exactly as they already pin `periodFrom`/`periodTo`.
+    Changing a rule that is already in force does not overwrite it. `PUT` closes it on the date the change takes effect and inserts a successor, returning the successor (with a new id) and `supersededRuleId`. `POST /rules/_bulk` does the same across a whole configuration, working out for itself which stored rules each submitted rule replaces.
+    `version` remains a plain optimistic-concurrency counter on `PUT`. `configVersion` and the `breakingChange` flag are **inert** — `breakingChange` is accepted and ignored, and nothing reads `configVersion`. A rule's history is its dates.
+    ## Tax heads
+    This service owns tax head registration in billing. Creating the first rule for a component registers a tax head for it, deriving the category from the rule type (`ADJUSTMENT` → `REBATE`, `TAX` → `TAX`, `PENALTY` → `PENALTY`, `INTEREST` → `INTEREST`, everything else → `OTHER`) and the order number from a band reserved for that rule type. `AGGREGATION` rules derive an attribute rather than a charge and get no tax head. Callers must not create tax heads themselves.
+
+    ## Tenant isolation
+    `tenantId` comes from the **`X-Tenant-ID` header** (or `requestMetadata.tenantId` on the canonical routes) and must not be sent in request bodies - no request schema has a `tenantId` field. Every row carries the tenant and every query filters by it; with schema-per-tenant on (the default), the tenant's rows also live in the tenant's own schema, created by tenant-migration from account's `account-migration` event (or `POST /calculator/internal/migrate`). Every `/v3` route requires the header; `/calculator/actuator/health` does not.
+servers:
+  - url: https://my-digit.example.org/calculator/v3
+    description: Production
+  - url: http://localhost:8080/calculator/v3
+    description: Local Development
+security:
+  - BearerAuth: []
+tags:
+  - name: Config
+    description: Manage per-tenant, per-module calculation rules (rate matrix, adjustment/rebate, penalty, interest,
+      tax, and aggregation).
+  - name: Calculation
+    description: Estimate and confirm tax/fee calculations against the caller's raw entity JSON.
+paths:
+  /{module}/rules:
+    post:
+      summary: Create a calculation rule
+      operationId: createCalculationRule
+      tags:
+        - Config
+      description: |
+        Creates a new calculation rule for a module + component under the calling tenant.
+
+        Each condition and formula variable declares its own `jsonPath` inline — only the attributes this rule actually needs. No separate entity-mapping resource is required.
+
+        **Path registration check (runs on every create/update):** for every attribute name referenced in `conditions` or `formulaVariables`, and for `subEntityPath` when `scope = SUBENTITY`, the engine checks whether that name is already registered for this module with a different path.
+        - First rule to use a name registers its `jsonPath` for (module, attributeName).
+        - Any later rule reusing that name with a **different** `jsonPath` is rejected with `409 ATTRIBUTE_PATH_CONFLICT`, naming the already-registered path.
+        - Reusing the name with the **same** `jsonPath` succeeds normally.
+
+        Returns `409 RULE_ALREADY_EXISTS` if an active rule already exists for the same (tenantId, module, component, conditions, effectiveFrom) combination — use PUT to update, or a new `effectiveFrom` to version it.
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+        - $ref: '#/components/parameters/UserAgentHeader'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/UserIdHeader'
+        - $ref: '#/components/parameters/ForwardedForHeader'
+        - $ref: '#/components/parameters/ClientId'
+        - $ref: '#/components/parameters/ClientSecret'
+        - $ref: '#/components/parameters/TimeStamp'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/ModulePath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CalculationRule'
+            examples:
+              rateMatrixEntityLevel:
+                summary: 'Trade license: staffing fee banded on employee count (entity-level, path registered here)'
+                value:
+                  ruleType: RATE_MATRIX
+                  component: STAFFING_FEE
+                  scope: ENTITY
+                  conditions:
+                    employeeCount:
+                      jsonPath: $.tradeLicenseDetail.employeeCount
+                      from: 10
+                      to: 25
+                  calculationType: FLAT
+                  value: 1200
+                  priority: 10
+                  effectiveFrom: 1711929600000
+              rateMatrixSubEntity:
+                summary: 'Trade license: per-accessory-type fee (sub-entity scope, iterates the accessories array)'
+                value:
+                  ruleType: RATE_MATRIX
+                  component: ACCESSORY_REGISTRATION_FEE
+                  scope: SUBENTITY
+                  subEntityPath: $.tradeLicenseDetail.accessories[*]
+                  conditions:
+                    accessoryType:
+                      jsonPath: type
+                      equals: WEIGHING_SCALE
+                  calculationType: PER_UNIT
+                  appliesOn:
+                    jsonPath: quantity
+                  value: 200
+                  priority: 10
+                  effectiveFrom: 1711929600000
+              aggregation:
+                summary: 'Trade license: derive total accessory count from the accessories array'
+                value:
+                  ruleType: AGGREGATION
+                  component: TOTAL_ACCESSORY_COUNT
+                  scope: SUBENTITY
+                  subEntityPath: $.tradeLicenseDetail.accessories[*]
+                  aggregateFunction: SUM
+                  sourceAttribute:
+                    jsonPath: quantity
+                  targetAttribute: numberOfAccessories
+                  priority: 1
+                  effectiveFrom: 1711929600000
+              bulkSurchargeOnDerivedTotal:
+                summary: Surcharge banded on the derived numberOfAccessories (registered by the aggregation rule
+                  above, reused here with the same canonical name — no jsonPath needed, it is not a raw-payload
+                  field)
+                value:
+                  ruleType: ADJUSTMENT
+                  component: BULK_ACCESSORY_SURCHARGE
+                  scope: ENTITY
+                  conditions:
+                    numberOfAccessories:
+                      derivedFrom: TOTAL_ACCESSORY_COUNT
+                      from: 4
+                  calculationType: FLAT
+                  value: 300
+                  appliesOn:
+                    componentRef: LICENSE_FEE
+                  dependsOn:
+                    - TOTAL_ACCESSORY_COUNT
+                  priority: 40
+                  effectiveFrom: 1711929600000
+              formulaPremisesFee:
+                summary: Formula fee using JSON Logic over two declared variables
+                value:
+                  ruleType: RATE_MATRIX
+                  component: PREMISES_SIZE_FEE
+                  scope: ENTITY
+                  conditions: {}
+                  calculationType: FORMULA
+                  formulaVariables:
+                    sizeOfPremiseSqm:
+                      jsonPath: $.tradeLicenseDetail.premises.sizeSqm
+                  formulaLogic:
+                    +:
+                      - 200
+                      - '*':
+                          - var: sizeOfPremiseSqm
+                          - 15
+                  priority: 20
+                  effectiveFrom: 1711929600000
+      responses:
+        '201':
+          description: Calculation rule created.
+          headers:
+            X-Response-Time:
+              $ref: '#/components/headers/X-Response-Time'
+            X-Response-Timestamp:
+              $ref: '#/components/headers/X-Response-Timestamp'
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+            X-Tenant-ID:
+              $ref: '#/components/headers/X-Tenant-ID'
+            X-Rate-Limit:
+              $ref: '#/components/headers/X-Rate-Limit'
+            X-Rate-Limit-Remaining:
+              $ref: '#/components/headers/X-Rate-Limit-Remaining'
+            X-Rate-Limit-Reset:
+              $ref: '#/components/headers/X-Rate-Limit-Reset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CalculationRule'
+              examples:
+                created:
+                  summary: STAFFING_FEE rule created
+                  value:
+                    id: 4ab96f75-6828-5673-c4gd-3d074g77bgb7
+                    module: trade-license
+                    ruleType: RATE_MATRIX
+                    component: STAFFING_FEE
+                    scope: ENTITY
+                    conditions:
+                      employeeCount:
+                        jsonPath: $.certificateDetail.employeeCount
+                        from: 10
+                        to: 25
+                    calculationType: FLAT
+                    value: 1200
+                    priority: 10
+                    roundOff: NEAREST_1
+                    isActive: true
+                    effectiveFrom: 1711929600000
+                    version: 1
+                    configVersion: 1
+                    auditDetail:
+                      createdBy: user-uuid-123
+                      createdTime: 1751260000000
+                      lastModifiedBy: user-uuid-123
+                      lastModifiedTime: 1751260000000
+        '400':
+          description: Validation error.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                validation:
+                  value:
+                    - code: INVALID_REQUEST
+                      message: calculationType is FLAT but 'value' is missing.
+        '409':
+          description: Either `RULE_ALREADY_EXISTS` (an active rule already matches this component/conditions/date),
+            or `ATTRIBUTE_PATH_CONFLICT` (an attribute or subEntityPath name is already registered for this module
+            with a different JSONPath).
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                pathConflict:
+                  summary: Attribute already mapped to a different path
+                  value:
+                    - code: ATTRIBUTE_PATH_CONFLICT
+                      message: '''employeeCount'' is already registered for module ''TradeLicense'' with jsonPath
+                      ''$.tradeLicenseDetail.employeeCount''. This rule declared ''$.tradeLicenseDetail.staffCount''.
+                      Use the registered path, or update all rules referencing this attribute together.'
+        '500':
+          description: Internal server error.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                serverError:
+                  value:
+                    - code: INTERNAL_SERVER_ERROR
+                      message: An unexpected error occurred. Retry with the same Idempotency-Key.
+        '401':
+          description: Unauthorized.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                unauthorized:
+                  value:
+                    - code: Unauthorized
+                      message: Missing or invalid bearer token.
+    get:
+      summary: Search calculation rules
+      operationId: searchCalculationRules
+      tags:
+        - Config
+      description: |
+        Returns calculation rules for the calling tenant, filtered by component, ruleType, `status` relative to `asOnDate`, and paged.
+        Returns an empty array when nothing matches. It never answers 404 — a caller has to be able to tell "this module has no rules yet" from "something went wrong".
+        `status` defaults to `ACTIVE`: the rules in force on `asOnDate`, which is the set pricing would use. **An admin screen listing what is configured wants `ALL`** — under `ACTIVE` a rule scheduled to start next month is invisible, including one just created.
+        Total matches are returned in the `X-Total-Count` header; the body stays a bare array.
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+        - $ref: '#/components/parameters/UserAgentHeader'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/ForwardedForHeader'
+        - $ref: '#/components/parameters/ClientId'
+        - $ref: '#/components/parameters/ClientSecret'
+        - $ref: '#/components/parameters/TimeStamp'
+        - name: component
+          in: query
+          required: false
+          schema:
+            type: string
+          description: The component code to filter by, e.g. STAFFING_FEE, ACCESSORY_REGISTRATION_FEE, CGST, PENALTY.
+        - name: ruleType
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/RuleType'
+          description: Filter by rule category.
+        - name: asOnDate
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          description: The date `status` is evaluated against. Defaults to today if omitted.
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/RuleStatus'
+          description: Which rules to return, relative to `asOnDate`. Defaults to ACTIVE.
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+          description: Page size.
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+          description: Row offset. Must be a whole multiple of `limit` — an offset that is not cannot be expressed
+            as a page and is rejected rather than quietly returning a different slice of rows than the caller asked
+            for.
+        - name: sort
+          in: query
+          required: false
+          schema:
+            type: string
+            example: effectiveFrom,desc
+          description: '`field` or `field,desc` over component, effectiveFrom, effectiveTo, priority, ruleType, createdTime.
+          Any other field is a 400 naming the valid ones. Defaults to component ascending then effectiveFrom descending,
+          which groups a component''s rules together with its most recent first.'
+        - $ref: '#/components/parameters/ModulePath'
+      responses:
+        '200':
+          description: Calculation rules returned. Empty array when nothing matches.
+          headers:
+            X-Total-Count:
+              description: Total rules matching the filter, before paging.
+              schema:
+                type: integer
+              example: 42
+            X-Response-Time:
+              $ref: '#/components/headers/X-Response-Time'
+            X-Response-Timestamp:
+              $ref: '#/components/headers/X-Response-Timestamp'
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+            X-Tenant-ID:
+              $ref: '#/components/headers/X-Tenant-ID'
+            X-Rate-Limit:
+              $ref: '#/components/headers/X-Rate-Limit'
+            X-Rate-Limit-Remaining:
+              $ref: '#/components/headers/X-Rate-Limit-Remaining'
+            X-Rate-Limit-Reset:
+              $ref: '#/components/headers/X-Rate-Limit-Reset'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/CalculationRule'
+              examples:
+                twoRules:
+                  summary: Two active rules for trade-license
+                  value:
+                    - id: 4ab96f75-6828-5673-c4gd-3d074g77bgb7
+                      module: trade-license
+                      ruleType: RATE_MATRIX
+                      component: STAFFING_FEE
+                      scope: ENTITY
+                      conditions:
+                        employeeCount:
+                          jsonPath: $.certificateDetail.employeeCount
+                          from: 10
+                          to: 25
+                      calculationType: FLAT
+                      value: 1200
+                      priority: 10
+                      roundOff: NEAREST_1
+                      isActive: true
+                      effectiveFrom: 1711929600000
+                      version: 1
+                      configVersion: 1
+                      auditDetail:
+                        createdBy: user-uuid-123
+                        createdTime: 1751260000000
+                        lastModifiedBy: user-uuid-123
+                        lastModifiedTime: 1751260000000
+                    - id: c3d4e5f6-3333-4444-5555-666677778888
+                      module: trade-license
+                      ruleType: TAX
+                      component: CGST
+                      scope: ENTITY
+                      conditions: {}
+                      calculationType: PERCENTAGE
+                      value: 9
+                      appliesOn:
+                        componentRef: STAFFING_FEE
+                      dependsOn:
+                        - STAFFING_FEE
+                      priority: 20
+                      roundOff: NEAREST_1
+                      isActive: true
+                      effectiveFrom: 1711929600000
+                      version: 1
+                      configVersion: 1
+                      auditDetail:
+                        createdBy: user-uuid-123
+                        createdTime: 1751260000000
+                        lastModifiedBy: user-uuid-123
+                        lastModifiedTime: 1751260000000
+        '400':
+          description: Bad Request.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                badRequest:
+                  value:
+                    - code: INVALID_REQUEST
+                      message: asOnDate must be a valid ISO date.
+        '404':
+          description: No rules found for the given filters.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                notFound:
+                  value:
+                    - code: RULE_NOT_FOUND
+                      message: No rules found for module 'trade-license' with the given filters.
+        '500':
+          description: Internal server error.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                serverError:
+                  value:
+                    - code: INTERNAL_SERVER_ERROR
+                      message: An unexpected error occurred.
+        '401':
+          description: Unauthorized.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                unauthorized:
+                  value:
+                    - code: Unauthorized
+                      message: Missing or invalid bearer token.
+  /{module}/rules/_bulk:
+    post:
+      summary: Write a whole fee configuration in one transaction
+      operationId: createCalculationRulesInBulk
+      tags:
+        - Config
+      description: |
+        Creates many rules atomically, working out for itself what each one replaces.
+
+        **For every component named in `rules`, the batch is that component's complete rule set.** Anything that component currently has and the batch does not is being replaced. Components not named are untouched, which is what makes it safe to send only what actually changed.
+
+        **The caller never says what to retire, and there is no supersede flag.** A predecessor has to close on the day its successor *opens*, not on the day the request arrives — closing it at "today" while the replacement starts in April would leave the component unpriceable for every application filed in between. Only this service knows the successor's start date, so only this service can pick the predecessor's end date.
+
+        Per component: the change date is the earliest `effectiveFrom` in the batch for that component. A submitted rule whose content matches a stored one is left exactly as it is. A stored rule the batch did not match is closed on the change date if it was in force, or deleted if it had not started yet. Everything else is created.
+
+        Content comparison ignores dates, JSON key order, null-valued fields and integer-versus-decimal formatting, so a rule counts as changed only when something about what it charges changed. Without that, resending a component's whole rule set would close and reinsert every band, recording five rate changes on a date when only one moved.
+
+        Use this rather than a loop of `POST /rules` for any component-level or screen-level save. One at a time, a failure partway through leaves the earlier rules saved with no indication of which — and two rules that overlap only each other both save, because neither conflicts with what was stored when it was checked.
+
+        Errors name the rule they came from (`rules[2]: ...`) so a caller can map each one back to the row it came from. Nothing is written if any rule is rejected.
+
+        **The order rules are sent in does not change the outcome.** A reference — `appliesOn.componentRef`, `dependsOn`, a `formulaVariables` entry, a condition's `derivedFrom` — resolves against the whole batch plus what is stored, not just the rows ahead of it, so a batch that declares a fee and then an adjustment on it is accepted exactly like the same rules sorted the other way. Coverage warnings read the whole batch for the same reason: read row by row, every band but the last would warn about a gap its own batch fills. Only the pairwise overlap check looks at preceding rows alone, so an overlapping pair is reported once, against the second of the two, rather than twice from both sides.
+
+        **`RULE_BACKDATED` is judged against stored rules only.** A component the batch itself introduces is not already live, so its own rows never make each other backdated — only a rule already in the database can.
+
+        **Each distinct warning is returned once, however many rules report it.** A coverage warning describes a component, not a row, so repeating it per rule would fill the response with duplicates of one problem and push any second, different problem off the screen. The `rules[N]` prefix is kept on the line that is returned, naming the first row to report it. Errors are not deduplicated — each one names a specific row to go and fix.
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+        - $ref: '#/components/parameters/UserAgentHeader'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/UserIdHeader'
+        - $ref: '#/components/parameters/ForwardedForHeader'
+        - $ref: '#/components/parameters/ClientId'
+        - $ref: '#/components/parameters/ClientSecret'
+        - $ref: '#/components/parameters/TimeStamp'
+        - $ref: '#/components/parameters/ModulePath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkRuleRequest'
+            examples:
+              twoBandsForOneComponent:
+                summary: A component's complete rule set, effective 1 April
+                value:
+                  rules:
+                    - ruleType: RATE_MATRIX
+                      component: BUSINESS_LICENSE_FEE
+                      scope: ENTITY
+                      conditions:
+                        area:
+                          jsonPath: $.certificateDetail.area
+                          from: 0
+                          to: 100
+                      calculationType: FLAT
+                      value: 1000
+                      effectiveFrom: 1775001600000
+                    - ruleType: RATE_MATRIX
+                      component: BUSINESS_LICENSE_FEE
+                      scope: ENTITY
+                      conditions:
+                        area:
+                          jsonPath: $.certificateDetail.area
+                          from: 100
+                      calculationType: FLAT
+                      value: 2000
+                      effectiveFrom: 1775001600000
+      responses:
+        '201':
+          description: Batch written. `created`, `unchanged` and `closed` say what happened to each rule.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkRuleResponse'
+        '400':
+          description: A rule is malformed on its own, or the body carries an unrecognised field.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              example:
+                - code: COMPONENT_INVALID_FORMAT
+                  message: 'rules[4]: Component ''licence fee'' is not a valid tax head code.'
+        '409':
+          description: A rule conflicts with an existing rule or with another rule in the same batch.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              example:
+                - code: RULE_OVERLAP
+                  message: 'rules[1]: This rule and an existing rule for component ''BUSINESS_LICENSE_FEE'' can both
+                  match the same application, and neither is more specific than the other.'
+        '422':
+          description: A rule is well formed but the resulting set is unusable.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              example:
+                - code: SLAB_NOT_PARTITIONED
+                  message: 'rules[2]: Slab tiers leave a gap between 100 and 200.'
+  /{module}/rules/{id}:
+    get:
+      summary: Get one calculation rule by id
+      operationId: getCalculationRule
+      tags:
+        - Config
+      description: |
+        Returns one rule **whatever its status** — expired and switched-off rules included.
+
+        Fetching by id deliberately ignores dates and the active flag: the caller has already named the exact row, and an expired rule is precisely what someone re-reading a past decision, or retrying after a `RULE_VERSION_CONFLICT`, is asking for. The 409 from `PUT` says "fetch the latest and retry" — this is the endpoint that does it.
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+        - $ref: '#/components/parameters/UserAgentHeader'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/ForwardedForHeader'
+        - $ref: '#/components/parameters/ClientId'
+        - $ref: '#/components/parameters/ClientSecret'
+        - $ref: '#/components/parameters/TimeStamp'
+        - $ref: '#/components/parameters/ModulePath'
+        - $ref: '#/components/parameters/RuleIdPath'
+      responses:
+        '200':
+          description: The rule.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CalculationRule'
+        '400':
+          description: The rule belongs to a different module than the one in the path.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              example:
+                - code: MODULE_MISMATCH
+                  message: Rule '4ab96f75-6828-5673-c4gd-3d074g77bgb7' belongs to module 'property-tax', not 'trade-license'.
+        '404':
+          description: No rule with this id.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              example:
+                - code: RULE_NOT_FOUND
+                  message: No rule found with id 4ab96f75-6828-5673-c4gd-3d074g77bgb7.
+    put:
+      summary: Update a calculation rule
+      operationId: updateCalculationRule
+      tags:
+        - Config
+      description: |
+        Edits a rule, **superseding it rather than overwriting it once it is in force**.
+
+        Two different things are called editing. Correcting a rule that has not started yet is fixing a draft: nothing was ever priced against it, so overwriting is right and the response is that same rule with `version` bumped. Changing a rule that is in force is a rate change — the old rate *was* true and stays true for every application filed while it was. So the live rule is closed on the date the change takes effect and a successor is inserted starting that day, in one transaction. **The response is the successor, which has a new `id`**, plus `supersededRuleId` naming the rule that was closed. Do not assume the returned id matches the one in the path.
+
+        `effectiveFrom` is **required** when the rule is in force (`409 RULE_EFFECTIVE_DATE_REQUIRED` otherwise) and must not be in the past (`409 RULE_BACKDATED`). It is optional on a rule that has not started yet.
+
+        Sending **only** `isActive` is a status flip, not a content change: applied in place, no version bump, no successor — nothing about what the rule charges moved.
+
+        Only include fields you want to change — omitted fields retain their current values. Note that this means a nullable field cannot be cleared: `null` reads as "not supplied".
+        `module`, `ruleType`, `component` and `scope` are immutable — delete and re-create the rule to change them.
+        The same attribute-path registration check described on POST runs on every update.
+        Returns `404` if no rule exists with the given `id`.
+        `breakingChange` is accepted and ignored, and nothing reads `configVersion`. A rule's history is its effective dates.
+        On success, the rule cache for this tenant+module is immediately invalidated.
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+        - $ref: '#/components/parameters/UserAgentHeader'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/UserIdHeader'
+        - $ref: '#/components/parameters/ForwardedForHeader'
+        - $ref: '#/components/parameters/ClientId'
+        - $ref: '#/components/parameters/ClientSecret'
+        - $ref: '#/components/parameters/TimeStamp'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/ModulePath'
+        - $ref: '#/components/parameters/RuleIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CalculationRuleUpdateRequest'
+            example:
+              version: 1
+              breakingChange: true
+              value: 2.5
+              effectiveFrom: 1743465600000
+      responses:
+        '200':
+          description: Calculation rule updated.
+          headers:
+            X-Response-Time:
+              $ref: '#/components/headers/X-Response-Time'
+            X-Response-Timestamp:
+              $ref: '#/components/headers/X-Response-Timestamp'
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+            X-Tenant-ID:
+              $ref: '#/components/headers/X-Tenant-ID'
+            X-Rate-Limit:
+              $ref: '#/components/headers/X-Rate-Limit'
+            X-Rate-Limit-Remaining:
+              $ref: '#/components/headers/X-Rate-Limit-Remaining'
+            X-Rate-Limit-Reset:
+              $ref: '#/components/headers/X-Rate-Limit-Reset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CalculationRule'
+              examples:
+                updated:
+                  summary: STAFFING_FEE amount increased, breakingChange
+                  value:
+                    id: 4ab96f75-6828-5673-c4gd-3d074g77bgb7
+                    module: trade-license
+                    ruleType: RATE_MATRIX
+                    component: STAFFING_FEE
+                    scope: ENTITY
+                    conditions:
+                      employeeCount:
+                        jsonPath: $.certificateDetail.employeeCount
+                        from: 10
+                        to: 25
+                    calculationType: FLAT
+                    value: 1500
+                    priority: 10
+                    roundOff: NEAREST_1
+                    isActive: true
+                    effectiveFrom: 1711929600000
+                    version: 2
+                    configVersion: 2
+                    auditDetail:
+                      createdBy: user-uuid-123
+                      createdTime: 1751260000000
+                      lastModifiedBy: user-uuid-123
+                      lastModifiedTime: 1751260000000
+        '400':
+          description: Validation error.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                validation:
+                  value:
+                    - code: INVALID_REQUEST
+                      message: value must be a positive number for calculationType FLAT.
+        '404':
+          description: No rule found with the given id.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                notFound:
+                  value:
+                    - code: RULE_NOT_FOUND
+                      message: No rule found with the given id.
+        '409':
+          description: Conflict — immutable field change attempted (module, ruleType, or component), a stale `version`
+            was supplied, or an `ATTRIBUTE_PATH_CONFLICT` was detected.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                staleVersion:
+                  value:
+                    - code: RULE_VERSION_CONFLICT
+                      message: Provided version 1 does not match current version 2. Fetch the latest and retry.
+        '500':
+          description: Internal server error.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                serverError:
+                  value:
+                    - code: INTERNAL_SERVER_ERROR
+                      message: An unexpected error occurred.
+        '401':
+          description: Unauthorized.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                unauthorized:
+                  value:
+                    - code: Unauthorized
+                      message: Missing or invalid bearer token.
+    delete:
+      summary: Delete a calculation rule
+      operationId: deleteCalculationRule
+      tags:
+        - Config
+      description: |
+        **Retires a rule rather than erasing it**, and `outcome` says which happened.
+
+        A rule that has been in force is part of the record of what applications were charged — nothing else stores the rate that produced a past bill, so erasing the row would make that bill permanently unexplainable. Such a rule is **closed** by setting `effectiveTo` to today, which stops it pricing anything from now on while leaving the history readable.
+
+        A rule that has not started yet is a different thing: a draft that priced nothing. That one is genuinely **deleted**, so an admin can still take back a mistake.
+
+        `deleted` is true only for a real deletion — `deleted: false` with `outcome: CLOSED` is **success**, not failure.
+
+        Does NOT deregister the attribute path this rule contributed — the (module, attributeName) → jsonPath registry entry persists as long as any other active rule still references that name, and is only released once no rule references it.
+        Idempotent — returns `200` even if no rule existed with the given id.
+
+        **Refused while another rule still reads this component's amount** (`409 RULE_HAS_DEPENDENTS`). A dependent is any still-relevant rule in the module that reaches this rule's `component` through `dependsOn`, an `appliesOn.componentRef`, a `formulaVariables` entry's `componentRef`, or a condition's `derivedFrom`. A dependent that is itself already fully closed does not count — it was never going to run again.
+
+        The check is at the **component** level, not the single row: a component is usually several rules (one per band), and a dependent reads "whatever FEE_A currently prices to", not one specific band. Blocking only the exact row would let an admin delete band 1 of 3 and leave the dependent quietly reading a partial remainder. There is no override flag — remove or repoint the dependent first. Without this the delete would succeed and fail much later instead, on the next real `/estimate`, with a message that does not point at what happened.
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+        - $ref: '#/components/parameters/UserAgentHeader'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/UserIdHeader'
+        - $ref: '#/components/parameters/ForwardedForHeader'
+        - $ref: '#/components/parameters/ClientId'
+        - $ref: '#/components/parameters/ClientSecret'
+        - $ref: '#/components/parameters/TimeStamp'
+        - $ref: '#/components/parameters/ModulePath'
+        - $ref: '#/components/parameters/RuleIdPath'
+      responses:
+        '200':
+          description: Rule deleted, closed, already closed, or never existed — see `outcome`.
+          headers:
+            X-Response-Time:
+              $ref: '#/components/headers/X-Response-Time'
+            X-Response-Timestamp:
+              $ref: '#/components/headers/X-Response-Timestamp'
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+            X-Tenant-ID:
+              $ref: '#/components/headers/X-Tenant-ID'
+            X-Rate-Limit:
+              $ref: '#/components/headers/X-Rate-Limit'
+            X-Rate-Limit-Remaining:
+              $ref: '#/components/headers/X-Rate-Limit-Remaining'
+            X-Rate-Limit-Reset:
+              $ref: '#/components/headers/X-Rate-Limit-Reset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteRuleResponse'
+              examples:
+                closed:
+                  summary: A rule that was in force, retired today
+                  value:
+                    deleted: false
+                    outcome: CLOSED
+                    effectiveTo: 1789948800000
+                deleted:
+                  summary: A rule that had not started yet, genuinely removed
+                  value:
+                    deleted: true
+                    outcome: DELETED
+                notFound:
+                  summary: Nothing there
+                  value:
+                    deleted: false
+                    outcome: NOT_FOUND
+        '400':
+          description: Bad Request.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                badRequest:
+                  value:
+                    - code: INVALID_REQUEST
+                      message: id must be a valid UUID.
+        '409':
+          description: Another rule still depends on this rule's component.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              example:
+                - code: RULE_HAS_DEPENDENTS
+                  message: 'Component ''BUSINESS_LICENSE_FEE'' cannot be removed: [LATE_FEE_PENALTY] still depends
+                  on its amount. Remove or redirect that dependency first.'
+        '500':
+          description: Internal server error.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                serverError:
+                  value:
+                    - code: INTERNAL_SERVER_ERROR
+                      message: An unexpected error occurred.
+        '401':
+          description: Unauthorized.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                unauthorized:
+                  value:
+                    - code: Unauthorized
+                      message: Missing or invalid bearer token.
+  /{module}/rules/attribute-paths:
+    get:
+      summary: List registered attribute paths for a module
+      operationId: listAttributePaths
+      tags:
+        - Config
+      description: |
+        Returns the current (attributeName → jsonPath) registry for a module — every canonical attribute name any active rule has declared, and the single path it resolves to.
+        Useful for a config-authoring UI to warn against reusing a name with a different path before the write-time `409` would otherwise catch it, and to review what a module's rules actually read from the raw payload.
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/ModulePath'
+      responses:
+        '200':
+          description: Registered attribute paths.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AttributePathRegistry'
+              example:
+                module: TradeLicense
+                entries:
+                  - attributeName: employeeCount
+                    jsonPath: $.tradeLicenseDetail.employeeCount
+                    scope: ENTITY
+                    source: RAW_PAYLOAD
+                    registeredByRuleId: 8a2c4a74-11e5-4c3e-9d9f-f7f4c0b1b9a3
+                  - attributeName: numberOfAccessories
+                    jsonPath: null
+                    scope: ENTITY
+                    source: DERIVED
+                    derivedFromComponent: TOTAL_ACCESSORY_COUNT
+                    registeredByRuleId: 3fa85f64-5717-4562-b3fc-2c963f66afa6
+                  - attributeName: accessories[*]
+                    jsonPath: $.tradeLicenseDetail.accessories[*]
+                    scope: SUBENTITY
+                    source: RAW_PAYLOAD
+                    registeredByRuleId: 4ab96f75-6828-5673-c4gd-3d074g77bgb7
+        '400':
+          description: Bad Request.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                badRequest:
+                  value:
+                    - code: INVALID_REQUEST
+                      message: module path segment is required.
+        '401':
+          description: Unauthorized.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                unauthorized:
+                  value:
+                    - code: Unauthorized
+                      message: Missing or invalid bearer token.
+  /{module}/estimate:
+    post:
+      summary: Estimate tax/fee for a raw entity payload
+      operationId: estimateCalculation
+      tags:
+        - Calculation
+      description: |
+        Computes a full tax/fee breakup directly against `entityDetail` — the caller's own domain JSON, in whatever shape it naturally exists. The engine does not require `entityDetail` to conform to any fixed schema; it only reads the specific JSONPaths that this module's active rules declare.
+
+        Evaluation flow:
+        1. Run all `AGGREGATION` rules first — resolve each `subEntityPath`, apply `aggregateFunction` over `sourceAttribute`, and inject the result into the entity context under `targetAttribute`.
+        2. Run `RATE_MATRIX` rules — for `scope: SUBENTITY` rules, resolve `subEntityPath` and evaluate once per array element; for `scope: ENTITY` rules, evaluate once against the root payload plus any derived attributes from step 1.
+        3. Apply `ADJUSTMENT` rules in ascending `priority` order.
+        4. Evaluate remaining `PENALTY`, `INTEREST`, `TAX` components in `dependsOn` topological order, using `asOnDate` for time-based components.
+        5. Round each line item per its rule's `roundOff`.
+        6. Group the resulting line items by `component`, summing amounts (this collapses sub-entity fan-out and any other rules sharing a component into one row per component), and drop any component whose summed amount is zero.
+
+        Fully stateless: nothing is persisted, nothing is looked up later. `calculationId` in the response is a fresh random UUID generated for this call only — it is not required by, or usable on, `/confirm`.
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+        - $ref: '#/components/parameters/UserAgentHeader'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/UserIdHeader'
+        - $ref: '#/components/parameters/ForwardedForHeader'
+        - $ref: '#/components/parameters/ClientId'
+        - $ref: '#/components/parameters/ClientSecret'
+        - $ref: '#/components/parameters/TimeStamp'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/ModulePath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EstimateRequest'
+            examples:
+              tradeLicenseRawPayload:
+                summary: Caller's own Trade License JSON, sent as-is
+                value:
+                  entityId: b3a12c84-1234-4321-a9fc-2b983e55bca3
+                  asOnDate: 1783036800000
+                  entityDetail:
+                    tradeLicenseDetail:
+                      applicationNo: TL-2026-000123
+                      employeeCount: 18
+                      category: RESTAURANT
+                      premises:
+                        sizeSqm: 120
+                      accessories:
+                        - type: WEIGHING_SCALE
+                          quantity: 3
+                        - type: GENERATOR
+                          quantity: 1
+              propertyTaxRawPayload:
+                summary: Caller's own Property JSON with a nested units array
+                value:
+                  entityId: property-123
+                  asOnDate: 1783036800000
+                  entityDetail:
+                    property:
+                      propertyId: property-123
+                      zoneClass: A1
+                      ownerType: ARMY
+                      ageOfBuilding: 35
+                      units:
+                        - floorNo: 0
+                          usageType: SHOP
+                          area: 400
+                          occupancy: RENTED
+                        - floorNo: 1
+                          usageType: RESIDENTIAL
+                          area: 600
+                          occupancy: SELF
+      responses:
+        '200':
+          description: Estimate computed successfully.
+          headers:
+            X-Response-Time:
+              $ref: '#/components/headers/X-Response-Time'
+            X-Response-Timestamp:
+              $ref: '#/components/headers/X-Response-Timestamp'
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+            X-Tenant-ID:
+              $ref: '#/components/headers/X-Tenant-ID'
+            X-Rate-Limit:
+              $ref: '#/components/headers/X-Rate-Limit'
+            X-Rate-Limit-Remaining:
+              $ref: '#/components/headers/X-Rate-Limit-Remaining'
+            X-Rate-Limit-Reset:
+              $ref: '#/components/headers/X-Rate-Limit-Reset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EstimateResponse'
+              examples:
+                staffingFeeEstimate:
+                  summary: Trade license estimate — STAFFING_FEE + CGST/SGST/cess
+                  value:
+                    calculationId: 8a2c4a74-11e5-4c3e-9d9f-f7f4c0b1b9a3
+                    entityId: b3a12c84-1234-4321-a9fc-2b983e55bca3
+                    module: trade-license
+                    status: DRAFT
+                    lineItems:
+                      - component: STAFFING_FEE
+                        amount: 1200
+                      - component: CGST
+                        amount: 108
+                      - component: SGST
+                        amount: 108
+                      - component: FIRE_CESS
+                        amount: 12
+                      - component: CANCER_CESS
+                        amount: 50
+                    taxableAmount: 1200
+                    totalAmount: 1478
+                    generatedAt: 1783073730000
+        '400':
+          description: Bad Request — module disabled for this tenant, or `entityDetail` is not a JSON object.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                badRequest:
+                  value:
+                    - code: INVALID_REQUEST
+                      message: entityDetail must be a JSON object.
+        '401':
+          description: Unauthorized — missing or invalid bearer token.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                unauthorized:
+                  value:
+                    - code: Unauthorized
+                      message: Missing or invalid bearer token.
+        '422':
+          description: 'Unprocessable — one of: a rule''s `jsonPath`/`subEntityPath` did not resolve against the
+            supplied `entityDetail` (`ATTRIBUTE_PATH_NOT_RESOLVED`); no RATE_MATRIX rule matched a subEntity (`RULE_NO_MATCH`);
+            or the module''s active rule set forms a cyclic dependency graph (`RULE_CYCLIC_DEPENDENCY`).'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                pathNotResolved:
+                  summary: Declared jsonPath absent from this payload
+                  value:
+                    - code: ATTRIBUTE_PATH_NOT_RESOLVED
+                      message: Rule 'STAFFING_FEE' expects '$.tradeLicenseDetail.employeeCount' but this path was
+                        not found in the supplied entityDetail.
+        '500':
+          description: Internal server error.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                serverError:
+                  value:
+                    - code: INTERNAL_SERVER_ERROR
+                      message: An unexpected error occurred.
+  /{module}/confirm:
+    post:
+      summary: Confirm a calculation into a demand and generate a bill
+      operationId: confirmCalculation
+      tags:
+        - Calculation
+      description: |
+        Recomputes the full breakup (the exact same evaluation flow as `/estimate`, against the `entityDetail` supplied in this call) and forwards it to billing:
+
+        1. Build one `LineItemCreate` per non-zero grouped component (`taxHeadCode` = component, `amount` = summed amount) and call billing's `POST /demands`, using `businessServiceCode`, `periodFrom`, `periodTo`, `consumerCode`, `billExpiryDays`, and `payer` (wrapped as a one-element list) as supplied on this request.
+
+        2. Call billing's `POST /bills/_generate` with the same `businessServiceCode`/`consumerCode`, `payerId` = this request's `payer`, and the optional `payerName`/`payerAddress`/`payerMobileNumber`/`payerEmail` fields.
+
+        3. Return that `Bill` response as-is.
+
+        This endpoint does not accept or look up a `calculationId` from a prior `/estimate` call — it always recomputes from the `entityDetail` supplied here. Nothing is persisted locally by this service, and no idempotency/replay handling of any kind is performed by this endpoint (see billing's own `Idempotency-Key` support on `createDemand` if that is needed).
+      parameters:
+        - $ref: '#/components/parameters/RequestIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+        - $ref: '#/components/parameters/UserAgentHeader'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/UserIdHeader'
+        - $ref: '#/components/parameters/ForwardedForHeader'
+        - $ref: '#/components/parameters/ClientId'
+        - $ref: '#/components/parameters/ClientSecret'
+        - $ref: '#/components/parameters/TimeStamp'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/ModulePath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmRequest'
+            example:
+              entityId: b3a12c84-1234-4321-a9fc-2b983e55bca3
+              asOnDate: 1783036800000
+              entityDetail:
+                tradeLicenseDetail:
+                  applicationNo: TL-2026-000123
+                  employeeCount: 18
+                  category: RESTAURANT
+              businessServiceCode: TL
+              periodFrom: 1751328000000
+              periodTo: 1782950400000
+              consumerCode: TL-2026-000123
+              billExpiryDays: 30
+              payer: individual-uuid-123
+              payerName: Jane Doe
+              payerAddress: 123 Main St
+              payerMobileNumber: '+15551234567'
+              payerEmail: jane@example.com
+      responses:
+        '201':
+          description: Demand created in billing and bill generated successfully; the generated Bill is returned.
+          headers:
+            X-Response-Time:
+              $ref: '#/components/headers/X-Response-Time'
+            X-Request-ID:
+              $ref: '#/components/headers/X-Request-ID'
+            X-Tenant-ID:
+              $ref: '#/components/headers/X-Tenant-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Bill'
+        '400':
+          description: Bad Request — missing or malformed fields.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                badRequest:
+                  value:
+                    - code: INVALID_REQUEST
+                      message: entityDetail must be a JSON object.
+        '401':
+          description: Unauthorized.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                unauthorized:
+                  value:
+                    - code: Unauthorized
+                      message: Missing or invalid bearer token.
+        '422':
+          description: Unprocessable — same causes as `/estimate` (`ATTRIBUTE_PATH_NOT_RESOLVED`, `RULE_NO_MATCH`,
+            `RULE_CYCLIC_DEPENDENCY`).
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                pathNotResolved:
+                  summary: Declared jsonPath absent from this payload
+                  value:
+                    - code: ATTRIBUTE_PATH_NOT_RESOLVED
+                      message: Rule 'STAFFING_FEE' expects '$.tradeLicenseDetail.employeeCount' but this path was
+                        not found in the supplied entityDetail.
+        '502':
+          description: Bad Gateway — billing's createDemand or generateBill call failed.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                billingFailure:
+                  value:
+                    - code: BILLING_INTEGRATION_FAILURE
+                      message: 'Failed to create demand in billing: <underlying error>'
+        '500':
+          description: Internal server error.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Error'
+              examples:
+                serverError:
+                  value:
+                    - code: INTERNAL_SERVER_ERROR
+                      message: An unexpected error occurred.
+components:
+  securitySchemes:
+    BearerAuth:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/securitySchemes/BearerAuth
+  parameters:
+    RequestIdHeader:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/parameters/RequestIdHeader
+    CorrelationIdHeader:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/parameters/CorrelationIdHeader
+    UserAgentHeader:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/parameters/UserAgentHeader
+    TenantIdHeader:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/parameters/TenantIdHeader
+    ForwardedForHeader:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/parameters/ForwardedForHeader
+    ClientId:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/parameters/ClientId
+    ClientSecret:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/parameters/ClientSecret
+    TimeStamp:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/parameters/TimeStamp
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Provide a unique value to prevent duplicate operations on retries.
+        For `/estimate` and `/confirm`: replaying the same key returns the original response instead of creating a duplicate calculation/record.
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+    ModulePath:
+      name: module
+      in: path
+      required: true
+      description: 'The module: a billing business-service code, e.g. TRADE_LICENSE. Free-form (not an enum) so
+        new modules need no spec change. Rules, prices and tax heads are all per module.'
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+        pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$
+    RuleIdPath:
+      name: id
+      in: path
+      required: true
+      description: The unique identifier of the calculation rule.
+      schema:
+        type: string
+        format: uuid
+    UserIdHeader:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/parameters/UserIdHeader
+  headers:
+    X-Response-Time:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/headers/X-Response-Time
+    X-Response-Timestamp:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/headers/X-Response-Timestamp
+    X-Request-ID:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/headers/X-Request-ID
+    X-Correlation-ID:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/headers/X-Correlation-ID
+    X-Tenant-ID:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/headers/X-Tenant-ID
+    X-Rate-Limit:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/headers/X-Rate-Limit
+    X-Rate-Limit-Remaining:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/headers/X-Rate-Limit-Remaining
+    X-Rate-Limit-Reset:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/headers/X-Rate-Limit-Reset
+  schemas:
+    Error:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/schemas/Error
+    ErrorCode:
+      type: string
+      description: |
+        Every `code` this service can return. Error bodies are always a JSON **array** of
+        `{ code, message }`, and regularly carry more than one entry — authoring validation
+        collects every problem with a submission rather than throwing on the first, so an admin
+        with four mistakes is told four times once rather than once four times.
+
+        On `POST /rules/_bulk` each message is prefixed with the rule it came from (`rules[2]: ...`).
+
+        **Rejected at save — the rule must be fixed**
+
+        | Code | HTTP | Means |
+        |---|---|---|
+        | `INVALID_REQUEST` | 400 | Shape problem, or an unrecognised property in the body |
+        | `COMPONENT_INVALID_FORMAT` | 400 | Component is not a valid billing tax head code |
+        | `CONDITION_MISSING_LOWER_BOUND` | 400 | A condition sets `to` without `from` |
+        | `CONDITION_INVERTED_RANGE` | 400 | `from` is above `to` |
+        | `CONDITION_EMPTY_RANGE` | 400 | `from` equals `to` — half-open, so `[n, n)` is empty. Use `equals` |
+        | `CONDITION_AMBIGUOUS` | 400 | Both `equals` and `from` set on one condition |
+        | `RULE_INCOMPLETE_FOR_TYPE` | 400 | The rule is missing a field its ruleType/calculationType needs to compute at all |
+        | `RULE_CONSTRAINT_VIOLATION` | 409 | A database constraint was violated; the message names it |
+        | `MODULE_MISMATCH` | 400 | The rule id belongs to a different module than the path |
+        | `RULE_ALREADY_EXISTS` | 409 | Identical conditions over an overlapping date range |
+        | `RULE_OVERLAP` | 409 | Two rules match the same input at equal specificity |
+        | `RULE_BACKDATED` | 409 | `effectiveFrom` in the past on a component already live |
+        | `RULE_EFFECTIVE_DATE_REQUIRED` | 409 | Editing a live rule without saying when it takes effect |
+        | `RULE_VERSION_CONFLICT` | 409 | `version` does not match the stored one |
+        | `RULE_SAME_DAY_CHANGE` | 409 | A rule would be closed on the instant it starts, leaving an empty range |
+        | `RULE_HAS_DEPENDENTS` | 409 | `DELETE` on a component another live rule still reads the amount of |
+        | `ATTRIBUTE_PATH_CONFLICT` | 409 | Attribute name already registered against a different jsonPath |
+        | `COMPONENT_RESERVED` | 409 | `targetAttribute` collides with a component code |
+        | `ORDER_CONFLICT` | 409 | Every order slot in the rule type's band is taken |
+        | `SLAB_NOT_PARTITIONED` | 422 | Tiers gap, overlap, invert, do not start at 0, or the last is bounded |
+        | `COMPONENT_NOT_FOUND` | 422 | `appliesOn.componentRef` names nothing producing an amount, or nothing covering this rule's whole date range |
+        | `ATTRIBUTE_PATH_UNKNOWN` | 422 | `derivedFrom` names no AGGREGATION in this module |
+        | `RULE_CYCLIC_DEPENDENCY` | 422 | This rule's component is part of a `dependsOn` cycle |
+        | `BUSINESS_SERVICE_NOT_FOUND` | 422 | Billing has no active business service for this module |
+        | `TAX_HEAD_PROVISIONING_FAILED` | 400 | Billing refused to register the tax head |
+
+        **At estimate / confirm**
+
+        | Code | HTTP | Means |
+        |---|---|---|
+        | `RULE_NOT_FOUND` | 404 | No rule with that id, or the module has no active rules at all |
+        | `RULE_NO_MATCH` | 422 | No rule matched — an uncovered value |
+        | `ATTRIBUTE_PATH_NOT_RESOLVED` | 422 | A needed field did not resolve, or held text where a number was required |
+        | `CALCULATION_NOTHING_TO_BILL` | 422 | Nothing matched, or every component netted to zero and was dropped |
+        | `CALCULATION_ZERO_TOTAL` | 422 | The fee is zero and billing cannot raise a bill for nothing |
+        | `BILLING_REJECTED` | 422 | Billing refused our data — our configuration, not an outage |
+        | `BILLING_UNAVAILABLE` | 502 | Billing is down, on the demand or bill call |
+        | `BILLING_INTEGRATION_FAILURE` | 502 | Billing's tax head catalogue or business service could not be read, or no bill came back |
+        | `TENANT_SCHEMA_NOT_FOUND` | 404 | The tenant schema does not exist in PostgreSQL |
+        | `INTERNAL_SERVER_ERROR` | 500 | Unexpected — should not happen |
+
+        **Warnings are not errors.** `POST /rules` and `POST /rules/_bulk` may return `201` with a
+        `warnings` array. They never block the write. `COVERAGE_GAP` reports a numeric hole in
+        a `RATE_MATRIX` component's bands, so an application whose value falls in it cannot be priced
+        at all — a hard failure at estimate, confirm and payment alike. `RULE_IGNORED_FIELD` says a field was set that this rule type
+        never reads - an AGGREGATION's `calculationType`, for instance - so the rule prices correctly
+        but not by the mechanism the admin thought they configured. On a bulk write each distinct
+        warning appears once, not once per rule that reports it.
+      enum:
+        - MISSING_HEADER
+        - TENANT_MISMATCH
+        - INVALID_REQUEST
+        - COMPONENT_INVALID_FORMAT
+        - CONDITION_MISSING_LOWER_BOUND
+        - CONDITION_INVERTED_RANGE
+        - CONDITION_EMPTY_RANGE
+        - CONDITION_AMBIGUOUS
+        - RULE_INCOMPLETE_FOR_TYPE
+        - RULE_CONSTRAINT_VIOLATION
+        - MODULE_MISMATCH
+        - RULE_ALREADY_EXISTS
+        - RULE_OVERLAP
+        - RULE_BACKDATED
+        - RULE_EFFECTIVE_DATE_REQUIRED
+        - RULE_VERSION_CONFLICT
+        - RULE_SAME_DAY_CHANGE
+        - RULE_HAS_DEPENDENTS
+        - ATTRIBUTE_PATH_CONFLICT
+        - COMPONENT_RESERVED
+        - ORDER_CONFLICT
+        - SLAB_NOT_PARTITIONED
+        - COMPONENT_NOT_FOUND
+        - ATTRIBUTE_PATH_UNKNOWN
+        - RULE_CYCLIC_DEPENDENCY
+        - BUSINESS_SERVICE_NOT_FOUND
+        - TAX_HEAD_PROVISIONING_FAILED
+        - RULE_NOT_FOUND
+        - RULE_NO_MATCH
+        - ATTRIBUTE_PATH_NOT_RESOLVED
+        - CALCULATION_NOTHING_TO_BILL
+        - CALCULATION_ZERO_TOTAL
+        - BILLING_REJECTED
+        - BILLING_UNAVAILABLE
+        - BILLING_INTEGRATION_FAILURE
+        - COVERAGE_GAP
+        - RULE_IGNORED_FIELD
+      example: SLAB_NOT_PARTITIONED
+    AuditDetail:
+      $ref: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/common.yaml#/components/schemas/AuditDetail
+    RuleType:
+      type: string
+      enum:
+        - RATE_MATRIX
+        - ADJUSTMENT
+        - PENALTY
+        - INTEREST
+        - TAX
+        - AGGREGATION
+      description: |
+        The category of calculation rule.
+        - **RATE_MATRIX**: Multi-dimensional base rate/slab lookup (e.g. ₹/sqft by zone+floor+size+usage, ₹/unit by accessory type).
+        - **ADJUSTMENT**: Rebate or exemption applied on top of a base component (owner-type rebate, age depreciation, bulk-accessory surcharge). Combinable — more than one may apply to the same entity.
+        - **PENALTY**: Time-based punitive component, typically dependent on days delayed past a due date.
+        - **INTEREST**: Time-based accrual component, typically dependent on principal and days delayed.
+        - **TAX**: Statutory tax head applied on a taxable base, e.g. CGST, SGST.
+        - **AGGREGATION**: Derives a single entity-level attribute by summing/counting/etc. over a sub-entity array (e.g. total accessory count from individual accessory line quantities), making it available to other rules as if it had been sent directly.
+    CalculationType:
+      type: string
+      enum:
+        - FLAT
+        - PERCENTAGE
+        - PER_UNIT
+        - SLAB
+        - FORMULA
+      description: |
+        How the rule's `value` (or `slabs`/`formulaLogic`) is applied.
+        - **FLAT**: A fixed amount, added or subtracted as-is.
+        - **PERCENTAGE**: `value` is a percentage (e.g. `9` = 9%) of the component referenced by `appliesOn.componentRef`.
+        - **PER_UNIT**: `value` is a per-unit rate multiplied by the numeric field referenced by `appliesOn.jsonPath`.
+        - **SLAB**: `slabs` defines tiered from/to bands applied against the numeric field referenced by `appliesOn.jsonPath`.
+        - **FORMULA**: `formulaLogic` (JSON Logic) is evaluated against the variables declared in `formulaVariables`, plus any component amounts listed in `dependsOn`.
+    Scope:
+      type: string
+      enum:
+        - ENTITY
+        - SUBENTITY
+      description: |
+        Whether this rule evaluates once against the whole entity payload (`ENTITY`), or once per element of a repeating sub-entity array (`SUBENTITY`, requires `subEntityPath`).
+    AttributeCondition:
+      type: object
+      required:
+        - jsonPath
+      description: |
+        A single matching condition, resolved directly against the caller's raw payload via `jsonPath` — either an exact match or a numeric/date range.
+        For `scope: SUBENTITY` rules, `jsonPath` is evaluated relative to each sub-entity element (e.g. `type`), not the document root.
+        If this attribute name is already registered for the module with a different `jsonPath`, the rule is rejected with `409 ATTRIBUTE_PATH_CONFLICT` — see the registration rule on `CalculationRule`.
+      properties:
+        jsonPath:
+          type: string
+          description: JSONPath to this attribute''s value. Root-relative for ENTITY scope (e.g. `$.tradeLicenseDetail.employeeCount`);
+            relative to the current sub-entity element for SUBENTITY scope (e.g. `type`).
+          example: $.tradeLicenseDetail.employeeCount
+          minLength: 1
+          maxLength: 256
+        derivedFrom:
+          type: string
+          nullable: true
+          description: Set instead of expecting a raw payload value — names the AGGREGATION (or other) component
+            code that produced this attribute. When set, jsonPath is not resolved against the raw payload; the value
+            is read from the already-computed derived attribute.
+          example: TOTAL_ACCESSORY_COUNT
+          minLength: 2
+          maxLength: 64
+        equals:
+          description: Exact value this attribute must equal for the condition to match. Mutually exclusive with
+            from/to.
+          example: WEIGHING_SCALE
+        from:
+          type: number
+          description: Inclusive lower bound of a range match. Required whenever `to` is set — a condition with
+            `to` alone is rejected (`CONDITION_MISSING_LOWER_BOUND`).
+          example: 10
+        to:
+          type: number
+          nullable: true
+          description: '**Exclusive** upper bound of a range match. Omit or null for unbounded-above. Ranges are
+            half-open `[from, to)`, which is what lets two bands be chained edge to edge — `[0,100)` and `[100,200)`
+            tile the line with no gap and no value matching both. Chaining at `to + 1` instead leaves every fractional
+            value between the bands matching no rule at all.'
+          example: 25
+      x-businessRules:
+        - Set jsonPath together with either equals, or from/to, or neither (a rule that only needs the attribute to
+          be present). Setting both equals and from/to on the same condition is rejected (`CONDITION_AMBIGUOUS`) —
+          a condition is either an exact match or a range match, never both.
+        - 'from must be set whenever to is (`CONDITION_MISSING_LOWER_BOUND`), from must be below to (`CONDITION_INVERTED_RANGE`),
+        and from must not equal to (`CONDITION_EMPTY_RANGE`): because the range is half-open, `[n, n)` is empty
+        and can never match. Use `equals: n` to mean exactly that value.'
+        - derivedFrom, when set, replaces jsonPath resolution entirely — the value is read from an already-computed
+          AGGREGATION result rather than the raw payload, and jsonPath is ignored.
+    AttributeBinding:
+      type: object
+      required:
+        - jsonPath
+      properties:
+        jsonPath:
+          type: string
+          description: JSONPath to the value bound to this variable name, for use in `formulaLogic`, `appliesOn`
+            (PER_UNIT/SLAB), or `subEntityPath` iteration.
+          example: $.tradeLicenseDetail.premises.sizeSqm
+          minLength: 1
+          maxLength: 256
+        componentRef:
+          type: string
+          nullable: true
+          description: Set instead of jsonPath when this binding refers to another component's already-computed
+            amount rather than a raw payload field (used by PERCENTAGE calculationType and by ADJUSTMENT `appliesOn`).
+          example: LICENSE_FEE
+          minLength: 2
+          maxLength: 64
+        derivedFrom:
+          type: string
+          minLength: 2
+          maxLength: 64
+          description: The targetAttribute (or component) of an AGGREGATION rule whose result this reads.
+      description: Points a variable name or a rule input at a source of truth for its value — either a jsonPath
+        into the raw entityDetail payload, or a componentRef pointing at another component's already-computed amount.
+        Used by formulaVariables, appliesOn, and sourceAttribute wherever a rule needs to say where a number comes
+        from.
+      x-businessRules:
+        - Exactly one of jsonPath or componentRef should be set on a given binding — jsonPath reads the raw payload,
+          componentRef reads another component's computed amount. Setting neither is a validation error at rule-write
+          time.
+    Slab:
+      type: object
+      required:
+        - from
+        - rate
+      properties:
+        from:
+          type: number
+          description: Inclusive lower bound of this tier.
+          example: 0
+        to:
+          type: number
+          nullable: true
+          description: '**Exclusive** upper bound of this tier. Omit or null for the final, unbounded tier. Half-open
+            like every other range here, so consecutive tiers are chained at the same number: `[0,100)` then `[100,200)`.'
+          example: 500000
+        rate:
+          type: number
+          description: Rate applied to the portion of the value within this tier.
+          example: 0.5
+      description: One tier of a SLAB calculationType rule. from/to define the inclusive band this tier covers over
+        the numeric value at appliesOn.jsonPath; rate is the multiplier applied only to the portion of the value
+        that falls inside this tier — not the whole value.
+      x-businessRules:
+        - to may be omitted only on the final, highest tier in a rule's slabs array — every other tier must have both
+          from and to.
+        - 'Tiers are true slabs, not brackets: a value of 700000 against tiers [0-500000 @ rate 0.5][500000+ @ rate
+        1] pays rate 0.5 on the first 500000 and rate 1 on the remaining 200000 — not rate 1 applied to the full
+        700000.'
+        - Tiers must form a mathematical partition of the range, and a set that does not is rejected with 422 `SLAB_NOT_PARTITIONED`.
+          The amount is the sum of (portion x rate) across every tier, which is only well defined when the tiers are
+          disjoint (so no portion is counted twice) and covering (so none is counted zero times). Nothing throws at
+          evaluation time when they are not — the number is simply wrong.
+        - 'Rejected: a gap between tiers (the uncovered portion is charged by nobody — silently undercharges); an
+        overlap (the shared portion is charged twice, at both rates); a tier whose to is at or below its from (the
+        engine computes a negative portion and skips the tier entirely); a first tier that does not start at 0 (values
+        below it produce no line item at all, so the component vanishes from the bill); and a final tier with a
+        to (anything above it is charged only up to that point).'
+    CalculationRule:
+      type: object
+      description: |
+        A single configurable calculation rule for a module + component under a tenant. Every attribute this rule reads is declared inline via `jsonPath` — there is no separate entity-mapping resource.
+      required:
+        - ruleType
+        - component
+        - scope
+        - calculationType
+        - effectiveFrom
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+          description: System-generated unique identifier (UUID) for this rule record.
+          example: 8a2c4a74-11e5-4c3e-9d9f-f7f4c0b1b9a3
+        module:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: The government module this rule belongs to, e.g. trade-license, driving-license, property-tax.
+            Resolved from the {module} path segment on write; always present on read. Free-form (not an enum) so
+            new modules can be onboarded without a spec change.
+          example: trade-license
+          readOnly: true
+        ruleType:
+          $ref: '#/components/schemas/RuleType'
+        component:
+          type: string
+          minLength: 2
+          maxLength: 64
+          description: The line-item code this rule produces or adjusts, e.g. STAFFING_FEE, ACCESSORY_REGISTRATION_FEE,
+            CGST, PENALTY, BULK_ACCESSORY_SURCHARGE. Referenced by other rules' `dependsOn` and `appliesOn.componentRef`
+            to build the evaluation graph.
+          example: STAFFING_FEE
+        scope:
+          $ref: '#/components/schemas/Scope'
+        subEntityPath:
+          type: string
+          nullable: true
+          description: |
+            Required when `scope = SUBENTITY`. JSONPath to the repeating array this rule iterates, e.g. `$.tradeLicenseDetail.accessories[*]`.
+            Any other rule sharing this `component` must resolve to the same path — enforced by the same registration-conflict check as attribute names.
+          example: $.tradeLicenseDetail.accessories[*]
+          minLength: 1
+          maxLength: 256
+        conditions:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/AttributeCondition'
+          description: Attribute-name to AttributeCondition map this rule matches against. An empty object matches
+            every entity/subEntity for this module.
+          example:
+            accessoryType:
+              jsonPath: type
+              equals: WEIGHING_SCALE
+        calculationType:
+          $ref: '#/components/schemas/CalculationType'
+        value:
+          type: number
+          description: Numeric rate/amount for FLAT, PERCENTAGE, and PER_UNIT. Percentage expressed in points (`9`
+            = 9%). Negative for FLAT deductions (rebates).
+          example: 200
+        slabs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Slab'
+          description: Ordered, non-overlapping tiers, required when calculationType = SLAB.
+          example:
+            - from: 0
+              to: 500000
+              rate: 0.5
+            - from: 500000
+              to: null
+              rate: 1
+        formulaLogic:
+          type: object
+          additionalProperties: true
+          description: 'JSON Logic (https://jsonlogic.com) expression, required when calculationType = FORMULA.
+            References variable names declared in `formulaVariables` via a var operator, e.g. {"var": "name"}.'
+          example:
+            +:
+              - 200
+              - '*':
+                  - var: sizeOfPremiseSqm
+                  - 15
+        formulaVariables:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/AttributeBinding'
+          description: Declares, per variable name used in `formulaLogic`, where its value comes from. Required
+            when calculationType = FORMULA.
+        appliesOn:
+          $ref: '#/components/schemas/AttributeBinding'
+          description: For PER_UNIT/SLAB, the numeric field (via jsonPath) the rate multiplies. For PERCENTAGE/ADJUSTMENT,
+            the component (via componentRef) being taxed or adjusted.
+        aggregateFunction:
+          type: string
+          enum:
+            - SUM
+            - COUNT
+            - MAX
+            - MIN
+            - AVG
+          nullable: true
+          description: Required when ruleType = AGGREGATION. Function applied over `sourceAttribute` across every
+            element resolved by `subEntityPath`.
+          example: SUM
+        sourceAttribute:
+          $ref: '#/components/schemas/AttributeBinding'
+          description: Required when ruleType = AGGREGATION. The per-sub-entity field (relative jsonPath) being
+            aggregated, e.g. `quantity`.
+        targetAttribute:
+          type: string
+          nullable: true
+          description: Required when ruleType = AGGREGATION. The canonical attribute name the aggregated result
+            is injected as, e.g. `numberOfAccessories` — becomes referenceable by other rules via `AttributeCondition.derivedFrom`.
+          example: numberOfAccessories
+          minLength: 2
+          maxLength: 64
+        dependsOn:
+          type: array
+          items:
+            type: string
+            minLength: 2
+            maxLength: 64
+          description: Component codes that must be evaluated before this one (topological ordering), e.g. an ADJUSTMENT
+            that reads a derived attribute lists the AGGREGATION component that produces it.
+          example:
+            - TOTAL_ACCESSORY_COUNT
+        priority:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 100
+          description: Evaluation order hint within the same dependency tier, and the order multiple matching ADJUSTMENT
+            rules apply. Lower values evaluate first.
+          example: 10
+        roundOff:
+          type: string
+          enum:
+            - NONE
+            - NEAREST_1
+            - NEAREST_10
+            - NEAREST_100
+          default: NEAREST_1
+          description: Rounding applied to this component's computed amount before it is added to the total.
+          example: NEAREST_1
+        isActive:
+          type: boolean
+          default: true
+          description: Whether this rule is active. Inactive rules are excluded from `/estimate` matching but retained
+            for audit/history.
+          example: true
+        effectiveFrom:
+          type: integer
+          format: int64
+          description: Date from which this rule version is applicable (inclusive).
+          example: 1711929600000
+        effectiveTo:
+          type: integer
+          format: int64
+          nullable: true
+          description: Date until which this rule version is applicable (inclusive). Null means open-ended / currently
+            active.
+          example: 1743379200000
+        version:
+          type: integer
+          format: int32
+          minimum: 1
+          readOnly: true
+          description: Server-managed counter incremented on every PUT. Used for optimistic concurrency.
+          example: 1
+        configVersion:
+          type: integer
+          format: int32
+          minimum: 1
+          readOnly: true
+          deprecated: true
+          description: '**Inert.** Nothing reads this and nothing increments it — `breakingChange` on an update
+            is accepted and ignored. A rule''s history is its dates: changing a rule that is in force closes it
+            and opens a successor, so what changed and when lives in effectiveFrom/effectiveTo rather than in a
+            counter.'
+          example: 1
+        supersededRuleId:
+          type: string
+          format: uuid
+          nullable: true
+          readOnly: true
+          description: 'Set only on the response to a `PUT` that superseded a live rule: the id of the rule that
+            was closed. The rule in that response is its **successor** and has a different id from the one the caller
+            addressed.'
+          example: 4ab96f75-6828-5673-c4gd-3d074g77bgb7
+        warnings:
+          type: array
+          readOnly: true
+          items:
+            $ref: '#/components/schemas/Error'
+          description: 'Returned by create and bulk only. Describes a rule set that saved and will price, but probably
+            not as intended — a gap in the bands of a RATE_MATRIX component, or a field the rule type never reads.
+            Never blocks the write. `COVERAGE_GAP` is the one that matters: an application whose value falls in
+            the gap cannot be priced, and that is a hard failure at estimate, confirm and payment alike.'
+        auditDetail:
+          $ref: '#/components/schemas/AuditDetail'
+      x-businessRules:
+        - module, ruleType, component, and scope are immutable after creation — delete and re-create the rule to change
+          any of them.
+        - 'Attribute-path registration: the first active rule (in any module) to reference a given attribute name
+        registers its `jsonPath` for (module, attributeName). Any later rule using the same name with a different
+        `jsonPath` is rejected with `409 ATTRIBUTE_PATH_CONFLICT`. This applies to `conditions` keys, `formulaVariables`
+        keys, `sourceAttribute`, `appliesOn`, and to `subEntityPath` grouped by shared `component`.'
+        - subEntityPath is required and must be a JSONPath ending in an array/wildcard segment when scope = SUBENTITY;
+          must be absent when scope = ENTITY.
+        - value is required and non-null when calculationType is FLAT, PERCENTAGE, or PER_UNIT.
+        - appliesOn.jsonPath is required when calculationType is PER_UNIT or SLAB; appliesOn.componentRef is required
+          when calculationType is PERCENTAGE or ruleType is ADJUSTMENT.
+        - slabs must contain at least one tier, sorted and non-overlapping, when calculationType = SLAB.
+        - 'formulaLogic and formulaVariables are both required when calculationType = FORMULA; every var reference
+        (e.g. {"var": "x"}) in formulaLogic must have a matching key in formulaVariables.'
+        - aggregateFunction, sourceAttribute, and targetAttribute are all required, and scope must be SUBENTITY, when
+          ruleType = AGGREGATION.
+        - dependsOn must not introduce a cycle across all active rules for a module — the resulting component graph
+          must be a DAG.
+        - effectiveFrom must be strictly before effectiveTo when effectiveTo is provided; no two active rules for
+          the same (tenantId, module, component) may have overlapping conditions and overlapping effective date ranges.
+        - When multiple RATE_MATRIX rules could match the same context, the engine selects the most specific match
+          — the rule with the fewest wildcarded condition keys wins.
+        - ADJUSTMENT rules are cumulative and applied in ascending priority order; RATE_MATRIX rules are expected
+          to be mutually exclusive per entity/sub-entity.
+        - AGGREGATION rules are always evaluated before any rule that lists their `component` in `dependsOn`, regardless
+          of `priority`.
+    RuleStatus:
+      type: string
+      enum:
+        - ACTIVE
+        - SCHEDULED
+        - EXPIRED
+        - INACTIVE
+        - ALL
+      description: How a rule stands relative to a date. Not stored — derived from `isActive`, `effectiveFrom` and
+        `effectiveTo` when rules are searched. ACTIVE is in force on the date asked about (the set pricing would
+        use); SCHEDULED is enabled but starts later; EXPIRED closed on or before that date; INACTIVE is switched
+        off whatever its dates say; ALL applies no filter.
+      example: ALL
+    BulkRuleRequest:
+      type: object
+      required:
+        - rules
+      properties:
+        rules:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/CalculationRule'
+          description: The rules to write. For every component named here, this is that component's complete rule
+            set.
+      description: A whole fee configuration in one request. There is deliberately no list of rules to retire and
+        no supersede flag — which stored rules a batch replaces, and the date each closes on, are both derived from
+        the batch itself.
+    BulkRuleResponse:
+      type: object
+      properties:
+        created:
+          type: array
+          items:
+            $ref: '#/components/schemas/CalculationRule'
+          description: Rules written by this batch.
+        unchanged:
+          type: array
+          items:
+            $ref: '#/components/schemas/CalculationRule'
+          description: Rules the batch sent that were already stored with identical content. Left exactly as they
+            were rather than closed and reinserted, so a component's history records the rate that actually moved
+            and not the ones that did not.
+        closed:
+          type: array
+          items:
+            $ref: '#/components/schemas/CalculationRule'
+          description: Rules this batch replaced, each ended on the day its successor starts.
+        warnings:
+          type: array
+          items:
+            $ref: '#/components/schemas/Error'
+          description: Advisory only, never blocking — a rule set that saved and will price, but probably not as
+            intended.
+      description: What a bulk write did, split by what happened to each rule.
+    DeleteRuleResponse:
+      type: object
+      properties:
+        deleted:
+          type: boolean
+          description: 'True only for a real deletion. `false` with `outcome: CLOSED` is success, not failure.'
+          example: false
+        outcome:
+          type: string
+          enum:
+            - DELETED
+            - CLOSED
+            - ALREADY_CLOSED
+            - NOT_FOUND
+          description: DELETED — the rule had not started yet, so it was genuinely removed. CLOSED — it had been
+            in force, so it was retired by setting `effectiveTo` to today, because erasing a rule that priced real
+            bills would make those bills permanently unexplainable. ALREADY_CLOSED and NOT_FOUND mean there was
+            nothing to do.
+          example: CLOSED
+        effectiveTo:
+          type: integer
+          format: int64
+          nullable: true
+          description: The date the rule was closed on, when it was closed rather than deleted.
+          example: 1789948800000
+      description: What a delete actually did, because a rule that has been in force is retired rather than erased.
+    CalculationRuleUpdateRequest:
+      allOf:
+        - $ref: '#/components/schemas/CalculationRule'
+        - type: object
+          required:
+            - version
+          properties:
+            version:
+              type: integer
+              description: Current version for optimistic concurrency check. Update is rejected with 409 if this does
+                not match the stored version.
+            breakingChange:
+              type: boolean
+              default: false
+              description: Inert. Accepted for backward compatibility and ignored — it does not bump `configVersion`,
+                and nothing reads `configVersion`.
+      description: Partial update payload for PUT on a single calculation rule. Include only the fields you want
+        to change — omitted fields keep their current stored values. module, ruleType, component, and scope cannot
+        be changed via this payload; delete and re-create the rule if any of those need to change.
+      x-businessRules:
+        - version must match the rule's current stored version exactly, or the update is rejected with 409 (stale
+          version — someone else edited this rule since you read it).
+        - breakingChange is inert - it is accepted and ignored, and nothing reads configVersion. A rule is traceable
+          through its effective dates, which record exactly what was in force when.
+    AttributePathRegistryEntry:
+      type: object
+      properties:
+        attributeName:
+          type: string
+          example: employeeCount
+          description: The canonical name rules reference in their conditions and formulaVariables keys — not necessarily
+            the raw payload's own field name, just whatever name the first rule that used it chose to call it.
+        jsonPath:
+          type: string
+          nullable: true
+          description: Null when source = DERIVED (value comes from an AGGREGATION component rather than the raw
+            payload).
+          example: $.tradeLicenseDetail.employeeCount
+        scope:
+          $ref: '#/components/schemas/Scope'
+        source:
+          type: string
+          enum:
+            - RAW_PAYLOAD
+            - DERIVED
+          description: RAW_PAYLOAD if resolved via jsonPath against entityDetail; DERIVED if produced by an AGGREGATION
+            rule.
+          example: RAW_PAYLOAD
+        derivedFromComponent:
+          type: string
+          nullable: true
+          description: Set when source = DERIVED — the AGGREGATION component that produces this attribute.
+          example: TOTAL_ACCESSORY_COUNT
+        registeredByRuleId:
+          type: string
+          format: uuid
+          description: The rule that first registered this name/path pair.
+          example: 8a2c4a74-11e5-4c3e-9d9f-f7f4c0b1b9a3
+      description: One entry in the (attributeName → jsonPath) registry for a module — shows where a canonical attribute
+        name currently resolves, and whether it comes straight from the raw payload or is derived by an AGGREGATION
+        rule.
+      x-businessRules:
+        - jsonPath is null when source = DERIVED — in that case derivedFromComponent names the AGGREGATION rule that
+          produces the value instead.
+    AttributePathRegistry:
+      type: object
+      properties:
+        module:
+          type: string
+          description: The module this registry belongs to.
+          example: trade-license
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/AttributePathRegistryEntry'
+          description: Every attribute name any active rule has registered for this module so far.
+          example:
+            - attributeName: employeeCount
+              jsonPath: $.certificateDetail.employeeCount
+              scope: ENTITY
+              source: RAW_PAYLOAD
+              registeredByRuleId: 4ab96f75-6828-5673-c4gd-3d074g77bgb7
+      description: Response wrapper for the attribute-path registry lookup — the full (attributeName → jsonPath)
+        mapping currently active for one module, built lazily from whichever rules have been written so far.
+      x-businessRules:
+        - This registry is read-only and derived — there is no direct write endpoint for it. Entries appear the moment
+          the first active rule for this module references that attribute name, and disappear once no active rule
+          references it anymore.
+    LineItem:
+      type: object
+      description: One row per distinct component, summed across every matched/evaluated CalculationRule that resolved
+        to it (sub-entity fan-out, or multiple rules sharing a component are collapsed into a single amount). Components
+        whose summed amount is zero are omitted entirely.
+      properties:
+        component:
+          type: string
+          example: ACCESSORY_REGISTRATION_FEE
+          description: The component code this line item represents. This is also the taxHeadCode forwarded to billing's
+            demand lineItems on /confirm.
+        amount:
+          type: number
+          description: Summed, rounded amount for this component. Negative for rebates/deductions. Never zero —
+            zero-sum components are dropped from the response.
+          example: 600
+      x-businessRules:
+        - No per-rule detail (ruleId, configVersion, resolvedJsonPath, subEntityIndex) is retained — nothing is persisted
+          after a calculation, so there is no later reconstruction to support. Per-rule detail lives only in server
+          logs if needed for debugging.
+    EstimateRequest:
+      type: object
+      required:
+        - entityId
+        - entityDetail
+      properties:
+        entityId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Caller-supplied identifier of the business entity this calculation is for (the property,
+            certificate, connection, etc.) — not a UUID format requirement, since the caller's own entity IDs may
+            not be UUIDs. Used by billing to tie a demand back to the right entity. Immutable for a given calculationId
+            — supply a new estimate if the calculation is genuinely for a different entity.
+          example: b3a12c84-1234-4321-a9fc-2b983e55bca3
+        asOnDate:
+          type: integer
+          format: int64
+          description: Date to calculate as of; drives PENALTY/INTEREST. Defaults to today if omitted.
+          example: 1783036800000
+        entityDetail:
+          type: object
+          additionalProperties: true
+          description: The caller's own domain JSON, in whatever hierarchy it naturally exists. The engine reads
+            only the JSONPaths declared by this module's active rules; every other field is ignored and does not
+            need to be described anywhere.
+      x-businessRules:
+        - entityId is required on every /estimate call and is immutable for the lifetime of the resulting calculationId.
+        - entityId is caller-defined and opaque to the engine — it is never matched against, never used in any rule
+          condition, purely a foreign key for billing.
+      description: Request payload to compute a fresh tax/fee breakup for one entity, against the caller's own raw
+        JSON in whatever shape it naturally exists. module is resolved from the {module} path segment, not from
+        this body.
+    EstimateResponse:
+      type: object
+      properties:
+        calculationId:
+          type: string
+          format: uuid
+          description: A random UUID generated for this response only — not persisted, not looked up again, and
+            not required on /confirm. Purely a client-side correlation aid for this one estimate.
+          example: 8a2c4a74-11e5-4c3e-9d9f-f7f4c0b1b9a3
+        entityId:
+          type: string
+          description: Echoes the entityId supplied on /estimate.
+          example: b3a12c84-1234-4321-a9fc-2b983e55bca3
+        module:
+          type: string
+          example: TradeLicense
+          readOnly: true
+          description: The module this calculation was performed under, resolved from the path.
+        status:
+          type: string
+          enum:
+            - DRAFT
+          example: DRAFT
+          description: Always DRAFT — /estimate is a stateless preview and this value is a literal, not a lifecycle
+            state (there is no separate CONFIRMED calculation resource anymore; /confirm forwards straight to billing).
+        lineItems:
+          type: array
+          items:
+            $ref: '#/components/schemas/LineItem'
+          description: One row per distinct, non-zero component — see LineItem.
+          example:
+            - component: STAFFING_FEE
+              amount: 1200
+            - component: CGST
+              amount: 108
+        taxableAmount:
+          type: number
+          example: 3300
+          description: Sum of all RATE_MATRIX and ADJUSTMENT line items, before TAX-type components (CGST/SGST/cess)
+            are applied.
+        totalAmount:
+          type: number
+          example: 3894
+          description: Final payable amount — sum of all line items after rounding.
+        asOnDate:
+          type: integer
+          format: int64
+          description: '**The date this estimate was priced against**, defaulted to today when the caller sent none.
+            Here so a quote and the bill that follows it can be compared: `/confirm` requires the date and pins
+            it to the application, so an estimate that defaulted to today for an application filed earlier is quoting
+            a different rule set than the one that will be billed. Send the application''s own date to make them
+            agree.'
+          example: 1783036800000
+        generatedAt:
+          type: integer
+          format: int64
+          description: Server timestamp when this breakup was computed.
+          example: 1783073730000
+      description: Response returned after a successful, fully stateless estimate computation — nothing is persisted
+        by this call.
+      x-businessRules:
+        - This endpoint never returns anything other than status DRAFT.
+        - Nothing about this response is persisted or retrievable later — recomputing (via /estimate or /confirm)
+          always re-runs the engine fresh against whatever entityDetail is supplied at call time.
+    ConfirmRequest:
+      type: object
+      required:
+        - entityId
+        - asOnDate
+        - entityDetail
+        - businessServiceCode
+        - periodFrom
+        - periodTo
+        - consumerCode
+      properties:
+        entityId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Caller-supplied identifier of the business entity this calculation is for. Same semantics
+            as EstimateRequest.entityId.
+          example: b3a12c84-1234-4321-a9fc-2b983e55bca3
+        asOnDate:
+          type: integer
+          format: int64
+          description: '**Required.** The date to price against — which rules are in force, and the base for PENALTY/INTEREST.
+            Mandatory here and optional on /estimate on purpose: this is the call that produces a bill, so defaulting
+            it would mean a retry, a replay, or an application sent back and resubmitted a month later gets re-priced
+            at whatever the rate is on the day of the retry, quietly billing something other than what was quoted.
+            Pin it to something stable about the application — normally its creation date — exactly as periodFrom/periodTo
+            are already pinned.'
+          example: 1783036800000
+        entityDetail:
+          type: object
+          additionalProperties: true
+          description: The caller's own domain JSON — same payload shape as EstimateRequest.entityDetail. /confirm
+            recomputes the full breakup itself; it does not reuse a prior /estimate result.
+        businessServiceCode:
+          type: string
+          pattern: ^[A-Z][A-Z0-9_]{1,31}$
+          description: Forwarded as-is to billing's demand and bill-generation calls.
+          example: TL
+        periodFrom:
+          type: integer
+          format: int64
+          description: Epoch millis. Forwarded as-is to billing's demand.
+          example: 1751328000000
+        periodTo:
+          type: integer
+          format: int64
+          description: Epoch millis. Forwarded as-is to billing's demand.
+          example: 1782950400000
+        consumerCode:
+          type: string
+          minLength: 2
+          maxLength: 64
+          description: Forwarded as-is to billing's demand and bill-generation calls.
+          example: TL-2026-000123
+        billExpiryDays:
+          type: integer
+          minimum: 0
+          maximum: 1095
+          description: Forwarded as-is to billing's demand.
+        payer:
+          type: string
+          minLength: 2
+          maxLength: 64
+          description: A single payer identifier. Forwarded to billing's demand (wrapped as a one-element list)
+            and as payerId on the bill-generation call.
+        payerName:
+          type: string
+          maxLength: 256
+          description: Forwarded as-is to billing's bill-generation call only.
+        payerAddress:
+          type: string
+          maxLength: 1024
+          description: Forwarded as-is to billing's bill-generation call only.
+        payerMobileNumber:
+          type: string
+          description: E.164 format. Forwarded as-is to billing's bill-generation call only.
+          maxLength: 16
+        payerEmail:
+          type: string
+          format: email
+          maxLength: 254
+          description: Forwarded as-is to billing's bill-generation call only.
+      description: Request payload to compute a calculation and forward it to billing as a demand, then generate
+        a bill. Carries the full entity payload (like EstimateRequest) plus the billing-specific fields the caller
+        supplies. No idempotency handling of any kind is performed here — replay protection, if needed, is billing's
+        own Idempotency-Key concern on its createDemand call, not this endpoint's.
+    Bill:
+      type: object
+      description: The response of billing's `POST /bills/_generate`, returned to the caller as-is. This service
+        does not define its own confirmed-calculation resource — full schema owned by billing-payment.yaml, mirrored
+        here just enough to document what /confirm actually returns.
+      externalDocs:
+        description: billing-payment.yaml — Bill schema
+        url: https://raw.githubusercontent.com/digitnxt/digit-specs/refs/heads/main/v3.0.0/billing-payment.yaml
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        payerId:
+          type: string
+        payerName:
+          type: string
+        payerAddress:
+          type: string
+        payerMobileNumber:
+          type: string
+        payerEmail:
+          type: string
+        businessServiceCode:
+          type: string
+        consumerCode:
+          type: string
+        billNumber:
+          type: string
+          readOnly: true
+          description: IDGen-generated bill number.
+        billIssueAt:
+          type: integer
+          format: int64
+          readOnly: true
+        billExpiryAt:
+          type: integer
+          format: int64
+        status:
+          type: string
+          enum:
+            - ACTIVE
+            - CANCELLED
+            - EXPIRED
+            - PAID
+            - PARTIALLY_PAID
+            - PAYMENT_CANCELLED
+        totalAmount:
+          type: string
+          format: decimal
+        totalCollectedAmount:
+          type: string
+          format: decimal
+        billDetails:
+          type: array
+          items:
+            type: object
+            description: One per source Demand. See billing-payment.yaml's BillDetail/BillAccountDetail for the
+              full schema.
+            properties:
+              id:
+                type: string
+                format: uuid
+              demandId:
+                type: string
+                format: uuid
+              amount:
+                type: string
+                format: decimal
+              billAccountDetails:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    taxHeadCode:
+                      type: string
+                      description: The component this line item was created from on /confirm.
+                    amount:
+                      type: string
+                      format: decimal
+      example:
+        id: c1a2b3d4-5555-6666-7777-888899990000
+        payerId: individual-uuid-123
+        payerName: Jane Doe
+        payerAddress: 123 Main St
+        payerMobileNumber: '+15551234567'
+        payerEmail: jane@example.com
+        businessServiceCode: TL
+        consumerCode: TL-2026-000123
+        billNumber: BILL-06151
+        billIssueAt: 1751328000000
+        billExpiryAt: 1753920000000
+        status: ACTIVE
+        totalAmount: '1478'
+        totalCollectedAmount: '0'
+        billDetails:
+          - id: d2b3c4e5-6666-7777-8888-999900001111
+            demandId: e3c4d5f6-7777-8888-9999-000011112222
+            amount: '1478'
+            billAccountDetails:
+              - taxHeadCode: STAFFING_FEE
+                amount: '1200'
+              - taxHeadCode: CGST
+                amount: '108'
+              - taxHeadCode: SGST
+                amount: '108'
+              - taxHeadCode: FIRE_CESS
+                amount: '12'
+              - taxHeadCode: CANCER_CESS
+                amount: '50'
